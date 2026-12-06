@@ -1,32 +1,112 @@
 [package]
-version = "0.1.3"
+version = "0.2.0"
 name = { en = "AI drawing", zh = "AI 生图" }
-summary = { en = "Draw pictures with GPT Image (or a compatible relay such as RightCode), optionally from reference images", zh = "用 GPT 生图画图（也接 RightCode 这类兼容的中转），可以带参考图" }
+summary = { en = "Draw pictures with OpenAI, RightCode (GPT Image and Nano Banana) or any compatible API, optionally from reference images", zh = "用 OpenAI、RightCode（GPT 生图和 Nano Banana）或兼容接口画图，可以带参考图" }
 author = "SHORiN-KiWATA"
 icon = "palette"
 needs = ["images"]
 
 # 配置项都在调用那一刻读，改了下一次调用就用上。
 
-[settings.base_url]
-type = "url"
-default = "https://api.openai.com/v1"
+[settings.provider]
+type = "option"
+choices = [
+  { value = "openai", name = { en = "OpenAI", zh = "OpenAI" }, description = { en = "Official OpenAI API", zh = "OpenAI 官方接口" } },
+  { value = "rightcode", name = { en = "RightCode", zh = "RightCode" }, description = { en = "RightCode drawing relay: GPT Image and Gemini (Nano Banana) models", zh = "RightCode 生图中转：GPT 生图和 Gemini（Nano Banana）模型" } },
+  { value = "compatible", name = { en = "Other compatible API", zh = "其他兼容接口" }, description = { en = "Any service that speaks the OpenAI Images API", zh = "任何兼容 OpenAI 生图接口的服务" } },
+]
+default = "openai"
 applies = "now"
-name = { en = "API address", zh = "接口地址" }
-description = { en = "OpenAI: leave as is. RightCode: https://api.site/draw. /v1 is appended when the address does not end in a version.", zh = "用 OpenAI 的不用改；用 RightCode 的填 https://api.site/draw。末尾没有 /v1 这类版本号的会自动补上 /v1。" }
+name = { en = "Provider", zh = "供应商" }
+description = { en = "Each provider keeps its own key and model below; only the chosen one is shown.", zh = "每家的 Key 和模型分开保存，下面只显示选中的那一家。" }
 
-[settings.api_key]
+[settings.openai]
+name = { en = "OpenAI", zh = "OpenAI" }
+shown_when = { provider = "openai" }
+
+[settings.openai.api_key]
 type = "secret"
 applies = "now"
 name = { en = "API key", zh = "API Key" }
 
-[settings.model]
+[settings.openai.model]
 type = "text"
 max = 100
 default = "gpt-image-1"
 applies = "now"
 name = { en = "Model", zh = "模型" }
-description = { en = "For example gpt-image-1, or gpt-image-2 on RightCode.", zh = "例如 gpt-image-1；RightCode 上是 gpt-image-2。" }
+description = { en = "For example gpt-image-1 or dall-e-3.", zh = "例如 gpt-image-1、dall-e-3。" }
+
+[settings.rightcode]
+name = { en = "RightCode", zh = "RightCode" }
+shown_when = { provider = "rightcode" }
+
+[settings.rightcode.base_url]
+type = "url"
+default = "https://api.site"
+applies = "now"
+name = { en = "API address", zh = "接口地址" }
+description = { en = "The site root, without /v1 or /draw.", zh = "填站点根地址，不带 /v1 或 /draw。" }
+
+[settings.rightcode.api_key]
+type = "secret"
+applies = "now"
+name = { en = "API key", zh = "API Key" }
+
+[settings.rightcode.model]
+type = "option"
+choices = [
+  { value = "gpt-image-2", name = { en = "gpt-image-2", zh = "gpt-image-2" }, description = { en = "Base model", zh = "基础模型" } },
+  { value = "gpt-image-2.5-flare", name = { en = "gpt-image-2.5-flare", zh = "gpt-image-2.5-flare" }, description = { en = "Speed first, everyday high quality", zh = "速度优先，日常高质量" } },
+  { value = "gpt-image-2.5-sunburst", name = { en = "gpt-image-2.5-sunburst", zh = "gpt-image-2.5-sunburst" }, description = { en = "Capability first, precise edits", zh = "能力优先，编辑精度高" } },
+  { value = "gpt-image-2.6-flare", name = { en = "gpt-image-2.6-flare", zh = "gpt-image-2.6-flare" }, description = { en = "Fast drawing and editing, can draw GIFs", zh = "快速生成和编辑，能画 GIF" } },
+  { value = "gpt-image-2.6-sunburst", name = { en = "gpt-image-2.6-sunburst", zh = "gpt-image-2.6-sunburst" }, description = { en = "Fine composition and editing, can draw GIFs", zh = "精细构图和编辑，能画 GIF" } },
+  { value = "gemini-3-pro-image-preview", name = { en = "Nano Banana Pro", zh = "Nano Banana Pro" }, description = { en = "gemini-3-pro-image-preview: quality and understanding first", zh = "gemini-3-pro-image-preview：画质和理解优先" } },
+  { value = "gemini-nano-banana-2.1", name = { en = "Nano Banana 2", zh = "Nano Banana 2" }, description = { en = "gemini-nano-banana-2.1: speed first", zh = "gemini-nano-banana-2.1：速度优先" } },
+]
+default = "gpt-image-2"
+applies = "now"
+name = { en = "Model", zh = "模型" }
+
+[settings.rightcode.frame_count]
+type = "int"
+min = 2
+max = 24
+default = 9
+applies = "now"
+name = { en = "GIF frames", zh = "GIF 帧数" }
+description = { en = "Only when the format is GIF on a gpt-image-2.6 model. More frames cost more.", zh = "只在图片格式选 GIF、模型是 gpt-image-2.6 时有用；帧越多越贵。" }
+
+[settings.rightcode.frame_duration_ms]
+type = "int"
+min = 20
+max = 2000
+default = 200
+applies = "now"
+name = { en = "GIF frame duration (ms)", zh = "GIF 每帧时长（毫秒）" }
+description = { en = "200 is about 5 frames per second.", zh = "200 大约是每秒 5 帧。" }
+
+[settings.compatible]
+name = { en = "Other compatible API", zh = "其他兼容接口" }
+shown_when = { provider = "compatible" }
+
+[settings.compatible.base_url]
+type = "url"
+applies = "now"
+name = { en = "API address", zh = "接口地址" }
+description = { en = "For example https://example.com/v1. /v1 is appended when the address does not end in a version.", zh = "例如 https://example.com/v1；末尾没有 /v1 这类版本号的会自动补上 /v1。" }
+
+[settings.compatible.api_key]
+type = "secret"
+applies = "now"
+name = { en = "API key", zh = "API Key" }
+
+[settings.compatible.model]
+type = "text"
+max = 100
+default = "gpt-image-1"
+applies = "now"
+name = { en = "Model", zh = "模型" }
 
 [settings.aspect_ratio]
 type = "option"
@@ -54,14 +134,14 @@ choices = ["1K", "2K", "4K"]
 default = "1K"
 applies = "now"
 name = { en = "Default resolution", zh = "默认清晰度" }
-description = { en = "Only RightCode uses it, and it decides the final size itself: in a 2026-10-30 test, 1K square came back 1254×1254 and 2K 16:9 came back 1672×940. OpenAI ignores it.", zh = "只有 RightCode 认，实际多大由它定：2026-10-30 实测 1K 方图交回 1254×1254，2K 的 16:9 交回 1672×940。OpenAI 不看这一项。" }
+description = { en = "RightCode only. GPT Image models get a pixel size from it (1K about 1024², 2K about 2048², 4K 3840×2160 worth of pixels); Gemini models take it as is. OpenAI ignores it.", zh = "只有 RightCode 认：GPT 生图模型按它算像素尺寸（1K 约 1024²、2K 约 2048²、4K 约 3840×2160 的总像素），Gemini 模型直接用。OpenAI 不看这一项。" }
 
 [settings.size]
 type = "text"
 max = 20
 applies = "now"
 name = { en = "Fixed size", zh = "固定尺寸" }
-description = { en = "Such as 1024x1024 or auto. When set, every image is this size and the aspect ratio and resolution are ignored.", zh = "例如 1024x1024 或 auto。填了就每张都照这个尺寸，宽高比、清晰度都不看。" }
+description = { en = "Such as 1024x1024 or auto. When set, every image is this size and the aspect ratio and resolution are ignored. On RightCode both sides must be multiples of 16, at most 3840. Gemini models ignore it.", zh = "例如 1024x1024 或 auto。填了就每张都照这个尺寸，宽高比、清晰度都不看。RightCode 要求宽高都是 16 的倍数、不超过 3840。Gemini 模型不看这一项。" }
 
 [settings.quality]
 type = "option"
@@ -69,12 +149,14 @@ choices = [
   { value = "auto", name = { en = "Auto", zh = "自动" }, description = { en = "Not sent; left to the service", zh = "不传，由服务自己定" } },
   { value = "low", name = { en = "Low", zh = "低" }, description = { en = "Fastest, cheapest", zh = "最快、最便宜" } },
   { value = "medium", name = { en = "Medium", zh = "中" } },
-  { value = "high", name = { en = "High", zh = "高" }, description = { en = "Slowest, most expensive", zh = "最慢、最贵" } },
+  { value = "high", name = { en = "High", zh = "高" } },
+  { value = "xhigh", name = { en = "Extra high", zh = "超高" }, description = { en = "RightCode gpt-image-2.5 / 2.6 only; others draw at high", zh = "只有 RightCode 的 gpt-image-2.5、2.6 认，其他按高画" } },
+  { value = "max", name = { en = "Max", zh = "最高" }, description = { en = "RightCode gpt-image-2.5 / 2.6 only; slowest, most expensive", zh = "只有 RightCode 的 gpt-image-2.5、2.6 认；最慢、最贵" } },
 ]
 default = "auto"
 applies = "now"
 name = { en = "Quality", zh = "画质" }
-description = { en = "Higher costs more and takes longer. auto sends nothing and leaves it to the service.", zh = "越高越贵、越慢。auto 不传，由服务自己定。" }
+description = { en = "Higher costs more and takes longer. auto sends nothing and leaves it to the service. Gemini models ignore it.", zh = "越高越贵、越慢。auto 不传，由服务自己定。Gemini 模型不看这一项。" }
 
 [settings.output_format]
 type = "option"
@@ -82,6 +164,7 @@ choices = [
   { value = "png", name = { en = "PNG", zh = "PNG" }, description = { en = "Lossless, largest", zh = "无损，文件最大" } },
   { value = "jpeg", name = { en = "JPEG", zh = "JPEG" }, description = { en = "Small, no transparency", zh = "小，不支持透明" } },
   { value = "webp", name = { en = "WebP", zh = "WebP" }, description = { en = "Small, supports transparency", zh = "小，支持透明" } },
+  { value = "gif", name = { en = "GIF animation", zh = "GIF 动图" }, description = { en = "RightCode gpt-image-2.6 only; others draw PNG", zh = "只有 RightCode 的 gpt-image-2.6 能画，其他画 PNG" } },
 ]
 default = "png"
 applies = "now"
@@ -98,7 +181,7 @@ choices = [
 default = "auto"
 applies = "now"
 name = { en = "Background", zh = "背景" }
-description = { en = "GPT Image models only. transparent needs png or webp.", zh = "只有 GPT Image 模型认。透明背景要配 png 或 webp。" }
+description = { en = "GPT Image models only. transparent needs png or webp, and RightCode does not support it.", zh = "只有 GPT Image 模型认。透明背景要配 png 或 webp，RightCode 不支持透明。" }
 
 [settings.moderation]
 type = "option"
@@ -109,14 +192,14 @@ choices = [
 default = "auto"
 applies = "now"
 name = { en = "Content filter", zh = "内容审核" }
-description = { en = "GPT Image models on OpenAI only: low filters less strictly.", zh = "只有 OpenAI 的 GPT Image 模型认：low 审得松一些。" }
+description = { en = "GPT Image models only: low filters less strictly.", zh = "只有 GPT Image 模型认：low 审得松一些。" }
 
 [settings.timeout]
 type = "int"
 min = 30
-max = 280
-default = 240
+max = 600
+default = 300
 applies = "now"
 name = { en = "Timeout (seconds)", zh = "超时（秒）" }
-description = { en = "How long to wait for one image. High quality and large sizes can take minutes.", zh = "等一张图最多等多久。高画质、大尺寸要几分钟也正常。" }
+description = { en = "How long to wait for one image. High quality, large sizes and GIFs can take minutes (a gpt-image-2.6-sunburst GIF up to 6).", zh = "等一张图最多等多久。高画质、大尺寸、GIF 要几分钟也正常（gpt-image-2.6-sunburst 的 GIF 要 5 到 6 分钟）。" }
 

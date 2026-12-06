@@ -45,7 +45,8 @@ class Sandbox(unittest.TestCase):
         env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "cfg"),
                    XDG_CACHE_HOME=str(root / "xdg-cache"), XDG_STATE_HOME=str(root / "xdg-state"),
                    XDG_DATA_HOME=str(root / "xdg-data"),
-                   MIYU_SETTINGS_JSON=json.dumps({"api_key": "sk-test", "base_url": "https://api.example.invalid/v1"}))
+                   MIYU_SETTINGS_JSON=json.dumps({"provider": "compatible", "compatible.api_key": "sk-test",
+                                                     "compatible.base_url": "https://api.example.invalid/v1"}))
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)

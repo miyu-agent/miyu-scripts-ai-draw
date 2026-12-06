@@ -3,7 +3,7 @@
 # 显示名称：AI 生图
 # Description: Draw a picture from a text prompt with the configured image model, optionally starting from reference images. The image is saved into the user's Pictures (the script cache where Pictures is not given) and attached for you to see.
 # 描述：照文字画一张图，可以带参考图；存进用户的图片目录（没有的会话存进脚本缓存），附上给 AI 看，要给人看用 show。
-# Timeout: 300
+# Timeout: 660
 # Parameters:
 # {"type": "object", "properties": {
 #   "prompt": {"type": "string", "description": "What to draw."},
@@ -43,19 +43,15 @@ RESOLUTIONS = ("1K", "2K", "4K")
 # Proxies in fake-IP mode (Clash and friends) answer every name from this range.
 FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
 
-# RightCode 的尺寸表：2K、4K 都是长边 2048
-RIGHTCODE_SIZES = {
-    "1:1": ("1024x1024", "2048x2048"),
-    "3:2": ("1536x1024", "2048x1365"),
-    "16:9": ("1536x864", "2048x1152"),
-    "4:3": ("1365x1024", "2048x1536"),
-    "5:4": ("1280x1024", "2048x1638"),
-    "21:9": ("1536x658", "2048x878"),
-    "2:3": ("1024x1536", "1365x2048"),
-    "3:4": ("1024x1365", "1536x2048"),
-    "9:16": ("864x1536", "1152x2048"),
-    "4:5": ("1024x1280", "1638x2048"),
-}
+# RightCode 的 OpenAI 系模型按像素给尺寸：宽高都是 16 的倍数、不超过 3840，总像素 655,360–8,294,400。
+# 三档清晰度按总像素取：1K ≈ 1024²，2K ≈ 2048²，4K = 3840×2160。
+RIGHTCODE_PIXELS = {"1K": 1024 * 1024, "2K": 2048 * 2048, "4K": 3840 * 2160}
+RIGHTCODE_MIN_PIXELS = 655_360
+RIGHTCODE_MAX_SIDE = 3840
+RIGHTCODE_FAILED = ("failed", "expired", "canceled", "cancelled")
+POLL_INTERVAL = 4
+POLL_REQUEST_TIMEOUT = 30
+SUBMIT_TIMEOUT = 60
 PORTRAIT = ("2:3", "3:4", "9:16", "4:5")
 LANDSCAPE = ("3:2", "16:9", "4:3", "5:4", "21:9")
 
@@ -89,6 +85,28 @@ def text_setting(settings, key, default=""):
     return value.strip() if isinstance(value, str) and value.strip() else default
 
 
+PROVIDERS = ("openai", "rightcode", "compatible")
+PROVIDER_NAMES = {"openai": "OpenAI", "rightcode": "RightCode", "compatible": "其他兼容接口"}
+PROVIDER_DEFAULTS = {
+    # 供应商: (接口地址, 模型)
+    "openai": ("https://api.openai.com/v1", "gpt-image-1"),
+    "rightcode": ("https://api.site", "gpt-image-2"),
+    "compatible": ("", "gpt-image-1"),
+}
+
+
+def provider_config(settings):
+    """Return (provider, base_url, api_key, model) for the chosen provider."""
+    provider = text_setting(settings, "provider", "openai")
+    if provider not in PROVIDERS:
+        fail(f"供应商只认 {'、'.join(PROVIDERS)}，设置里是 {provider}")
+    base_default, model_default = PROVIDER_DEFAULTS[provider]
+    # OpenAI 官方的地址写死；其余两家的地址在各自那一节里填
+    base_url = base_default if provider == "openai" else text_setting(settings, f"{provider}.base_url", base_default)
+    return (provider, base_url, text_setting(settings, f"{provider}.api_key"),
+            text_setting(settings, f"{provider}.model", model_default))
+
+
 def endpoint(base_url, path):
     """Append /v1 unless the address already ends in a version segment."""
     base = base_url.rstrip("/")
@@ -97,17 +115,26 @@ def endpoint(base_url, path):
     return f"{base}/{path}"
 
 
-# RightCode 的接口域名：2026-11 起国内用 api.site，旧的 right.codes、rightapi.ai 海外照旧能用。
-RIGHTCODE_HOSTS = ("api.site", "right.codes", "rightapi.ai")
-
-
-def is_rightcode(base_url):
-    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
-    return any(host == name or host.endswith("." + name) for name in RIGHTCODE_HOSTS)
+def site_root(base_url):
+    """The address without a trailing version segment: RightCode serves /v1 and /v1beta side by side."""
+    return re.sub(r"/v\d+[a-z]*$", "", base_url.rstrip("/"))
 
 
 def is_gpt_image(model):
     return "gpt-image" in model.lower()
+
+
+def is_gemini(model):
+    return model.lower().startswith("gemini")
+
+
+def rightcode_extended(model):
+    """gpt-image-2.5 / 2.6: take quality xhigh and max."""
+    return bool(re.match(r"gpt-image-2\.[56]", model.lower()))
+
+
+def rightcode_gif(model):
+    return model.lower().startswith("gpt-image-2.6")
 
 
 # --------------------------------------------------------------------------
@@ -326,17 +353,35 @@ def load_reference(ref):
 # request
 # --------------------------------------------------------------------------
 
-def resolve_size(fixed, rightcode, model, aspect, resolution):
+def resolve_size(fixed, model, aspect):
+    """OpenAI 官方和兼容接口：几档固定尺寸。"""
     if fixed:
         return fixed
-    if rightcode:
-        pair = RIGHTCODE_SIZES.get(aspect)
-        return pair and pair[0 if resolution == "1K" else 1]
     if is_gpt_image(model):
         if aspect == "1:1":
             return "1024x1024"
         return "1024x1536" if aspect in PORTRAIT else "1536x1024" if aspect in LANDSCAPE else "auto"
     return "1024x1792" if aspect in PORTRAIT else "1792x1024" if aspect in LANDSCAPE else "1024x1024"
+
+
+def rightcode_size(fixed, aspect, resolution):
+    """RightCode 的 OpenAI 系模型：按宽高比和清晰度算出合规的像素尺寸。"""
+    if fixed:
+        return fixed
+    if aspect == "auto":
+        return "auto"
+    w_ratio, h_ratio = (int(part) for part in aspect.split(":"))
+    pixels = RIGHTCODE_PIXELS[resolution]
+    width = (pixels * w_ratio / h_ratio) ** 0.5
+    height = width * h_ratio / w_ratio
+    scale = min(1.0, RIGHTCODE_MAX_SIDE / max(width, height))
+    width = int(width * scale) // 16 * 16
+    height = min(RIGHTCODE_MAX_SIDE, round(width * h_ratio / w_ratio / 16) * 16)
+    if width * height > RIGHTCODE_PIXELS["4K"]:
+        height -= 16
+    if width * height < RIGHTCODE_MIN_PIXELS:
+        width, height = width + 16, height + 16
+    return f"{width}x{height}"
 
 
 def multipart(fields, files):
@@ -353,53 +398,95 @@ def multipart(fields, files):
     return bytes(out), f"multipart/form-data; boundary={boundary}"
 
 
-def build_request(settings, prompt, aspect, resolution, references):
-    base_url = text_setting(settings, "base_url", "https://api.openai.com/v1")
-    model = text_setting(settings, "model", "gpt-image-1")
-    rightcode = is_rightcode(base_url)
-    gpt_image = is_gpt_image(model)
-    fields = {"model": model, "prompt": prompt, "n": 1}
-    size = resolve_size(text_setting(settings, "size"), rightcode, model, aspect, resolution)
-    if size:
-        fields["size"] = size
+def headers_for(key, content_type=None):
+    headers = {"Authorization": f"Bearer {key}", "User-Agent": "miyu-ai-draw/0.2"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    return headers
+
+
+def common_fields(settings, model, quality_ok, format_ok, transparent_ok, notes):
+    """画质、格式、背景：服务不认的值换掉或不传，并在 notes 里说一声。"""
+    fields = {}
     quality = text_setting(settings, "quality", "auto")
+    if quality in ("xhigh", "max") and not quality_ok:
+        notes.append(f"画质 {quality} 只有 RightCode 的 gpt-image-2.5、2.6 认，这次按 high 画。")
+        quality = "high"
     if quality != "auto":
         fields["quality"] = quality
-    if gpt_image:
-        output_format = text_setting(settings, "output_format", "png")
-        if output_format != "png":
-            fields["output_format"] = output_format
-        background = text_setting(settings, "background", "auto")
-        if background != "auto":
-            fields["background"] = background
-    headers = {"Authorization": f"Bearer {text_setting(settings, 'api_key')}", "User-Agent": "miyu-ai-draw/0.1"}
+    if not is_gpt_image(model):
+        return fields
+    output_format = text_setting(settings, "output_format", "png")
+    if output_format == "gif" and not format_ok:
+        notes.append("GIF 只有 RightCode 的 gpt-image-2.6 模型能画，这次画的是 PNG。")
+        output_format = "png"
+    if output_format != "png":
+        fields["output_format"] = output_format
+    background = text_setting(settings, "background", "auto")
+    if background == "transparent" and not transparent_ok:
+        notes.append("RightCode 不支持透明背景，这次没有传。")
+        background = "auto"
+    if background != "auto":
+        fields["background"] = background
+    return fields
 
-    if rightcode:
-        # RightCode：参考图以 base64 数组放进 generations 的 JSON；带参考图时它交回网址
-        if aspect != "auto":
-            fields["aspect_ratio"] = aspect
-        if references:
-            fields["image"] = [base64.b64encode(data).decode() for data, _ in references]
-            fields["response_format"] = "url"
-        body = json.dumps(fields, ensure_ascii=False).encode()
-        headers["Content-Type"] = "application/json"
-        return endpoint(base_url, "images/generations"), body, headers
+
+def openai_request(settings, base_url, key, model, prompt, aspect, references, notes):
+    """OpenAI 官方和兼容接口：没有参考图走 generations（JSON），有参考图走 edits（multipart）。"""
+    fields = {"model": model, "prompt": prompt, "n": 1}
+    size = resolve_size(text_setting(settings, "size"), model, aspect)
+    if size:
+        fields["size"] = size
+    fields.update(common_fields(settings, model, False, False, True, notes))
     if references:
-        # OpenAI：参考图走 edits，multipart，字段名 image[]
-        body, headers["Content-Type"] = multipart(fields, references)
-        return endpoint(base_url, "images/edits"), body, headers
-    if gpt_image:
+        body, content_type = multipart(fields, references)
+        return endpoint(base_url, "images/edits"), body, headers_for(key, content_type)
+    if is_gpt_image(model):
         if text_setting(settings, "moderation", "auto") != "auto":
             fields["moderation"] = text_setting(settings, "moderation")
     else:
         # DALL·E 这类默认交网址，要它直接交图
         fields["response_format"] = "b64_json"
-    headers["Content-Type"] = "application/json"
-    return endpoint(base_url, "images/generations"), json.dumps(fields, ensure_ascii=False).encode(), headers
+    body = json.dumps(fields, ensure_ascii=False).encode()
+    return endpoint(base_url, "images/generations"), body, headers_for(key, "application/json")
+
+
+def rightcode_request(settings, base_url, key, model, prompt, aspect, resolution, references, notes):
+    """RightCode：统一异步。OpenAI 系走 /v1/images/*，Gemini 系走 /v1beta/models/{model}:generateContent。"""
+    headers = headers_for(key, "application/json")
+    root = site_root(base_url)
+    if is_gemini(model):
+        parts = [{"text": prompt}]
+        parts += [{"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode()}}
+                  for data, mime in references]
+        image_config = {"imageSize": resolution}
+        if aspect != "auto":
+            image_config["aspectRatio"] = aspect
+        fields = {"async": True, "contents": [{"role": "user", "parts": parts}],
+                  "generationConfig": {"imageConfig": image_config}}
+        url = f"{root}/v1beta/models/{urllib.parse.quote(model, safe='')}:generateContent"
+        return url, json.dumps(fields, ensure_ascii=False).encode(), headers
+
+    fields = {"model": model, "prompt": prompt, "n": 1, "async": True,
+              "size": rightcode_size(text_setting(settings, "size"), aspect, resolution)}
+    fields.update(common_fields(settings, model, rightcode_extended(model), rightcode_gif(model), False, notes))
+    if fields.get("output_format") == "gif":
+        for name in ("frame_count", "frame_duration_ms"):
+            value = settings.get(f"rightcode.{name}")
+            if isinstance(value, int) and not isinstance(value, bool):
+                fields[name] = value
+    if text_setting(settings, "moderation", "auto") != "auto":
+        fields["moderation"] = text_setting(settings, "moderation")
+    path = "images/generations"
+    if references:
+        # JSON 传图才能异步（multipart 会同步等）：data URL 数组
+        fields["images"] = [f"data:{mime};base64,{base64.b64encode(data).decode()}" for data, mime in references]
+        path = "images/edits"
+    return f"{root}/v1/{path}", json.dumps(fields, ensure_ascii=False).encode(), headers
 
 
 def error_text(body, key):
-    text = body.decode("utf-8", "replace")
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
     try:
         detail = json.loads(text).get("error")
         if isinstance(detail, dict):
@@ -415,7 +502,8 @@ def error_text(body, key):
 
 
 def call_api(url, body, headers, timeout, key):
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    """POST when body is given, GET otherwise; returns the raw response."""
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST" if body is not None else "GET")
     try:
         with DIRECT.open(request, timeout=timeout) as response:
             return read_capped(response, MAX_RESULT_BYTES * 2)
@@ -432,12 +520,84 @@ def call_api(url, body, headers, timeout, key):
         fail(f"连不上生图接口 {urllib.parse.urlsplit(url).netloc}：{reason}")
 
 
-def extract_image(raw, base_host, timeout):
+def parse_json(raw):
     try:
         response = json.loads(raw)
     except json.JSONDecodeError:
         fail(f"生图接口交回的不是 JSON：{' '.join(raw[:200].decode('utf-8', 'replace').split())}")
-    items = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(response, dict):
+        fail(f"生图接口交回的不是 JSON 对象：{json.dumps(response, ensure_ascii=False)[:300]}")
+    return response
+
+
+def task_error(response, key):
+    error = response.get("error")
+    if isinstance(error, dict):
+        error = error.get("message") or error.get("code")
+    return error_text(str(error or response.get("message") or response.get("status")), key)
+
+
+def finished(response):
+    return "data" in response or "candidates" in response
+
+
+def rightcode_wait(url, body, headers, deadline, key, root):
+    """提交任务，轮询 /v1/tasks/{id} 到交回 data（OpenAI 系）或 candidates（Gemini 系）。"""
+    timeout = max(1, min(SUBMIT_TIMEOUT, int(deadline - time.monotonic())))
+    response = parse_json(call_api(url, body, headers, timeout, key))
+    if finished(response):
+        return response
+    if str(response.get("status", "")).lower() in RIGHTCODE_FAILED or not response.get("task_id"):
+        fail(f"RightCode 没接下这个任务：{task_error(response, key)}")
+    task_id = str(response["task_id"])
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
+        fail(f"RightCode 交回的任务编号不对：{task_id[:100]}")
+    poll_url = f"{root}/v1/tasks/{task_id}"
+    poll_headers = {k: v for k, v in headers.items() if k != "Content-Type"}
+    progress(f"queued as {task_id}")
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail(f"任务 {task_id} 还没画完就到了超时。画质、尺寸调低些，或者在软件包页把超时调长")
+        time.sleep(min(POLL_INTERVAL, remaining))
+        response = parse_json(call_api(poll_url, None, poll_headers,
+                                       max(1, min(POLL_REQUEST_TIMEOUT, int(deadline - time.monotonic()))), key))
+        if finished(response):
+            return response
+        status = str(response.get("status", "")).lower()
+        if status in RIGHTCODE_FAILED:
+            fail(f"RightCode 没画成（{status}）：{task_error(response, key)}")
+        if isinstance(response.get("progress"), (int, float)):
+            progress(f"{status or 'drawing'} {int(response['progress'])}%")
+
+
+def fetch(url, base_host, timeout):
+    progress("downloading the image")
+    try:
+        return download(url, MAX_RESULT_BYTES, timeout, trusted_host=base_host)
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        fail(f"图画好了，但下不下来：{exc}")
+
+
+def extract_image(response, base_host, timeout):
+    """Return (bytes, revised prompt) from an OpenAI-style data list or Gemini-style candidates."""
+    if "candidates" in response:
+        for candidate in response.get("candidates") or []:
+            parts = ((candidate or {}).get("content") or {}).get("parts") or [] if isinstance(candidate, dict) else []
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inline_data") or part.get("inlineData")
+                if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+                    try:
+                        return base64.b64decode(inline["data"], validate=True), ""
+                    except ValueError:
+                        fail("生图接口交回的图片数据解不开")
+                text = part.get("text")
+                if isinstance(text, str) and text.strip().startswith(("http://", "https://")):
+                    return fetch(text.strip(), base_host, timeout), ""
+        fail(f"生图接口交回的里面没有图：{json.dumps(response, ensure_ascii=False)[:300]}")
+    items = response.get("data")
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
         fail(f"生图接口交回的里面没有图：{json.dumps(response, ensure_ascii=False)[:300]}")
     first = items[0]
@@ -448,11 +608,7 @@ def extract_image(raw, base_host, timeout):
         except ValueError:
             fail("生图接口交回的 b64_json 解不开")
     if isinstance(first.get("url"), str):
-        progress("downloading the image")
-        try:
-            return download(first["url"], MAX_RESULT_BYTES, timeout, trusted_host=base_host), revised
-        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
-            fail(f"图画好了，但下不下来：{exc}")
+        return fetch(first["url"], base_host, timeout), revised
     fail("生图接口交回的里面既没有 b64_json 也没有 url")
 
 
@@ -490,9 +646,13 @@ def main():
     if not isinstance(args, dict):
         fail("参数要是一个 JSON 对象")
     settings = load_settings()
-    key = text_setting(settings, "api_key")
+    provider, base_url, key, model = provider_config(settings)
     if not key:
-        fail("还没填 API Key：在设置的「软件包」页找「AI 生图」，填接口地址和 API Key")
+        fail(f"还没填 API Key：在设置的「软件包」页找「AI 生图」，在 {PROVIDER_NAMES[provider]} 那一节填 API Key")
+    if not base_url:
+        fail(f"还没填接口地址：在设置的「软件包」页找「AI 生图」，在 {PROVIDER_NAMES[provider]} 那一节填接口地址")
+    if not model:
+        fail(f"还没填模型：在设置的「软件包」页找「AI 生图」，在 {PROVIDER_NAMES[provider]} 那一节填模型")
 
     prompt = str(args.get("prompt") or "").strip()
     if not prompt:
@@ -509,12 +669,19 @@ def main():
     references = [load_reference(ref) for ref in refs]
 
     timeout = settings.get("timeout")
-    timeout = timeout if isinstance(timeout, int) and not isinstance(timeout, bool) and 30 <= timeout <= 280 else 240
-    url, body, headers = build_request(settings, prompt, aspect, resolution, references)
-    progress(f"drawing with {text_setting(settings, 'model', 'gpt-image-1')}")
+    timeout = timeout if isinstance(timeout, int) and not isinstance(timeout, bool) and 30 <= timeout <= 600 else 300
+    notes = []
+    progress(f"drawing with {model} on {PROVIDER_NAMES[provider]}")
     started = time.monotonic()
-    raw = call_api(url, body, headers, timeout, key)
-    data, revised = extract_image(raw, (urllib.parse.urlsplit(url).hostname or "").lower(), timeout)
+    if provider == "rightcode":
+        url, body, headers = rightcode_request(settings, base_url, key, model, prompt, aspect, resolution,
+                                               references, notes)
+        response = rightcode_wait(url, body, headers, started + timeout, key, site_root(base_url))
+    else:
+        url, body, headers = openai_request(settings, base_url, key, model, prompt, aspect, references, notes)
+        response = parse_json(call_api(url, body, headers, timeout, key))
+    download_timeout = max(REFERENCE_TIMEOUT, int(started + timeout - time.monotonic()))
+    data, revised = extract_image(response, (urllib.parse.urlsplit(url).hostname or "").lower(), download_timeout)
     elapsed = time.monotonic() - started
     info = sniff(data)
     if not info:
@@ -552,6 +719,7 @@ def main():
     out = [f"画好了，存在 `{path}` — {width}×{height} {EXT[mime].upper()} {human(len(data))}，用了 {elapsed:.0f} 秒。"]
     if references:
         out.append(f"照 {len(references)} 张参考图画的。")
+    out.extend(notes)
     if revised and revised != prompt:
         out.append(f"服务改写后的提示词：{revised}")
     if attached:

@@ -4,29 +4,34 @@
 
 # AI 生图
 
-> <sub>本文档由 Anthropic 的 Claude Fable 5.2 生成。</sub>
+> <sub>本文档由 Anthropic 的 Claude Opus 5.5 生成。</sub>
 
-这是 Miyu 的一个脚本软件包，提供一件工具 `ai_draw`，它按照文字描述画一张图，也可以带上参考图。它使用 OpenAI 的 GPT 生图，也支持 RightCode 这类兼容的中转服务。画好的图会存进用户的图片目录，同时附给 AI 查看；如果要给人看，AI 会再用 `show` 打开它。
+这是 Miyu 的一个脚本软件包，提供一件工具 `ai_draw`，它按照文字描述画一张图，也可以带上参考图。它可以使用 OpenAI 官方接口、RightCode 生图中转（GPT 生图和 Gemini 的 Nano Banana 模型），也可以使用其他兼容 OpenAI 生图接口的服务。画好的图会存进用户的图片目录，同时附给 AI 查看；如果要给人看，AI 会再用 `show` 打开它。
 
 ## 设置
 
-这个软件包的配置项在设置的 `软件包` 页里，找到 `AI 生图` 即可：
+这个软件包的配置项在设置的 `软件包` 页里，找到 `AI 生图` 即可。先选择 `供应商`，下面只显示这一家的那一节；每一家的 Key 和模型分开保存，切换供应商以后不需要重新填写。
+
+| 供应商 | 那一节的配置项 |
+|---|---|
+| `OpenAI` | `API Key`（必填）；`模型`，默认是 `gpt-image-1`。接口地址固定为 `https://api.openai.com/v1` |
+| `RightCode` | `接口地址`，默认是 `https://api.site`，填写站点的根地址，不要带 `/v1` 或 `/draw`；`API Key`（必填）；`模型`，从下拉菜单中选择 `gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare`、`gpt-image-2.6-sunburst`、`Nano Banana Pro`（`gemini-3-pro-image-preview`）或 `Nano Banana 2`（`gemini-nano-banana-2.1`），默认是 `gpt-image-2`；`GIF 帧数`（默认 9）和 `GIF 每帧时长（毫秒）`（默认 200），这两项只在画 GIF 时使用 |
+| `其他兼容接口` | `接口地址`（必填，例如 `https://example.com/v1`，末尾没有 `/v1` 这类版本号时会自动补上 `/v1`）；`API Key`（必填）；`模型`，默认是 `gpt-image-1` |
+
+下面这些配置项对所有供应商都有效：
 
 | 项 | 默认 | 说明 |
 |---|---|---|
-| `接口地址` | `https://api.openai.com/v1` | 使用 OpenAI 时不需要修改；使用 RightCode 时填写 `https://api.site/draw`（旧地址 `https://www.right.codes/draw` 在海外仍然可以使用）。如果地址末尾没有 `/v1` 这类版本号，工具会自动补上 `/v1` |
-| `API Key` | 无 | 必填，填写服务的密钥 |
-| `模型` | `gpt-image-1` | 在 RightCode 上是 `gpt-image-2` |
 | `默认宽高比` | `auto` | AI 没有指定宽高比时使用这个值 |
-| `默认清晰度` | `1K` | 只有 RightCode 识别这一项，实际尺寸由它决定（实测时 1K 的方图是 1254×1254，2K 的 16:9 是 1672×940） |
-| `固定尺寸` | 无 | 例如 `1024x1024`；填写以后每张图都使用这个尺寸，不再考虑宽高比和清晰度 |
-| `画质` | `auto` | 可选 `low`、`medium`、`high`；选 `auto` 时不传这个参数 |
-| `图片格式` | `png` | 只有 GPT Image 模型识别这一项；`jpeg`、`webp` 的文件更小 |
-| `背景` | `auto` | 只有 GPT Image 模型识别这一项；透明背景需要搭配 `png` 或 `webp` |
-| `内容审核` | `auto` | 只有 OpenAI 的 GPT Image 模型识别这一项；`low` 的审核宽松一些 |
-| `超时（秒）` | 240 | 范围是 30–280 |
+| `默认清晰度` | `1K` | 只有 RightCode 识别这一项。GPT 生图模型按照它和宽高比算出像素尺寸（1K 约为 1024²、2K 约为 2048²、4K 约为 3840×2160 的总像素）；Gemini 模型直接使用这个值 |
+| `固定尺寸` | 无 | 例如 `1024x1024`；填写以后每张图都使用这个尺寸，不再考虑宽高比和清晰度。RightCode 要求宽和高都是 16 的倍数、不超过 3840；Gemini 模型不使用这一项 |
+| `画质` | `auto` | 可选 `low`、`medium`、`high`、`xhigh`、`max`；选 `auto` 时不传这个参数。`xhigh` 和 `max` 只有 RightCode 的 gpt-image-2.5、2.6 模型支持，其他模型按 `high` 画。Gemini 模型不使用这一项 |
+| `图片格式` | `png` | 只有 GPT 生图模型识别这一项；`jpeg`、`webp` 的文件更小；`gif` 动图只有 RightCode 的 gpt-image-2.6 模型能画，其他模型画 PNG |
+| `背景` | `auto` | 只有 GPT 生图模型识别这一项；透明背景需要搭配 `png` 或 `webp`，RightCode 不支持透明背景，选了也不会传 |
+| `内容审核` | `auto` | 只有 GPT 生图模型识别这一项；`low` 的审核宽松一些 |
+| `超时（秒）` | 300 | 范围是 30–600。高画质、大尺寸和 GIF 可能需要几分钟，gpt-image-2.6-sunburst 的 GIF 需要 5 到 6 分钟 |
 
-所有配置项都在调用的那一刻读取，所以修改以后下一次调用就会生效。
+所有配置项都在调用的那一刻读取，所以修改以后下一次调用就会生效。如果某个配置项不适用于当前的供应商或模型，工具会在结果里说明这一次是怎么处理的。
 
 ## 参数
 
@@ -43,8 +48,8 @@
 
 这一节说明工具如何选择接口、决定尺寸、保存图片和处理网络请求。
 
-- **工具根据接口地址选择两套接口中的一套**：如果接口地址的域名是 `api.site`、`right.codes` 或 `rightapi.ai`，就使用 RightCode 的接口：参考图以 base64 数组的形式放进 `/v1/images/generations` 的 JSON，并带上宽高比和它的尺寸表。其他地址使用 OpenAI 的接口：没有参考图时使用 `/v1/images/generations`，有参考图时使用 `/v1/images/edits`（multipart，字段是 `image[]`）。
-- 尺寸：对于 RightCode，工具按宽高比和清晰度查表得出请求的尺寸（尺寸表沿用旧版，2K、4K 请求的长边都是 2048），返回的图片多大由 RightCode 决定；对于 GPT Image 模型，竖图是 `1024x1536`，横图是 `1536x1024`，方图是 `1024x1024`，`auto` 交给服务决定；其他模型（DALL·E 这类）使用 `1024x1792`、`1792x1024`、`1024x1024`。
+- **OpenAI 和其他兼容接口**：没有参考图时使用 `/v1/images/generations`，有参考图时使用 `/v1/images/edits`（multipart，字段是 `image[]`），同步等待结果。尺寸：GPT 生图模型的竖图是 `1024x1536`，横图是 `1536x1024`，方图是 `1024x1024`，`auto` 交给服务决定；其他模型（DALL·E 这类）使用 `1024x1792`、`1792x1024`、`1024x1024`。
+- **RightCode** 按照它的[生图接口文档](https://docs.rightapi.ai/docs/rc_draw/)使用异步接口：工具提交任务时带上 `"async": true`，拿到 `task_id` 以后每 4 秒查询一次 `/v1/tasks/{task_id}`，直到结果出来、任务失败或者到达超时。GPT 生图模型没有参考图时使用 `/v1/images/generations`，有参考图时使用 `/v1/images/edits`，参考图以 data URL 数组（`images`）放进 JSON；Gemini 模型使用 `/v1beta/models/{模型}:generateContent`，参考图作为 `inline_data` 放进 `parts`，宽高比和清晰度放进 `generationConfig.imageConfig`。RightCode 返回的是图片网址，工具会把图片下载下来保存。
 - 图片保存在图片目录（`MIYU_PICTURES_DIR`）下的 `AI生图/<时间>-<提示词开头>.png`，不会自动清理。群聊、陌生人私聊这类会话没有图片目录，图片会改存到脚本缓存目录（`MIYU_CACHE_DIR`）下的 `images/`，只保留最近的 20 张。工具不会往工作区里写任何东西。
 - 附给 AI 查看的图片要符合 Miyu 的规格：不超过 5 MiB，每条边不超过 8000 像素；超出的图片只保存、不附上（把图片格式换成 `jpeg` 或 `webp`，文件就会变小）。
 - 脚本不自己判断谁能使用、参考图能从哪里读取：群聊和陌生人私聊使用哪个预设由场所规则决定，如果你不想让那些会话消耗你的额度，就在对应的预设里关闭 `AI 生图`；那些会话的沙盒本来就读不到本机其他位置的文件。
