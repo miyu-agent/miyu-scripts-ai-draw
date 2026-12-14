@@ -48,7 +48,7 @@
 
 这一节说明工具如何选择接口、决定尺寸、保存图片和处理网络请求。
 
-- **OpenAI 和其他兼容接口**：没有参考图时使用 `/v1/images/generations`，有参考图时使用 `/v1/images/edits`（multipart，字段是 `image[]`），同步等待结果。尺寸：GPT 生图模型的竖图是 `1024x1536`，横图是 `1536x1024`，方图是 `1024x1024`，`auto` 交给服务决定；其他模型（DALL·E 这类）使用 `1024x1792`、`1792x1024`、`1024x1024`。
+- **OpenAI 和其他兼容接口**：没有参考图时使用 `/v1/images/generations`，有参考图时使用 `/v1/images/edits`（multipart，字段是 `image[]`），同步等待结果。尺寸：GPT 生图模型的竖图是 `1024x1536`，横图是 `1536x1024`，方图是 `1024x1024`，`auto` 交给服务决定；其他模型（DALL·E 这类）使用 `1024x1792`、`1792x1024`、`1024x1024`。非 GPT 生图模型在没有参考图时，会按 `response_format=b64_json`、`url`、不传的顺序依次尝试：只有接口返回 `400` 或 `422` 且错误信息提到 `response_format` 或被拒的格式值时才会切换下一种，其余错误原样上报、不重试；发生切换时会在结果中说明实际使用的格式。
 - **RightCode** 按照它的[生图接口文档](https://docs.rightapi.ai/docs/rc_draw/)使用异步接口：工具提交任务时带上 `"async": true`，拿到 `task_id` 以后每 4 秒查询一次 `/v1/tasks/{task_id}`，直到结果出来、任务失败或者到达超时。GPT 生图模型没有参考图时使用 `/v1/images/generations`，有参考图时使用 `/v1/images/edits`，参考图以 data URL 数组（`images`）放进 JSON；Gemini 模型使用 `/v1beta/models/{模型}:generateContent`，参考图作为 `inline_data` 放进 `parts`，宽高比和清晰度放进 `generationConfig.imageConfig`。RightCode 返回的是图片网址，工具会把图片下载下来保存。
 - 图片保存在图片目录（`MIYU_PICTURES_DIR`）下的 `AI生图/<时间>-<提示词开头>.png`，不会自动清理。群聊、陌生人私聊这类会话没有图片目录，图片会改存到脚本缓存目录（`MIYU_CACHE_DIR`）下的 `images/`，只保留最近的 20 张。工具不会往工作区里写任何东西。
 - 附给 AI 查看的图片要符合 Miyu 的规格：不超过 5 MiB，每条边不超过 8000 像素；超出的图片只保存、不附上（把图片格式换成 `jpeg` 或 `webp`，文件就会变小）。

@@ -84,12 +84,17 @@ class Sandbox(unittest.TestCase):
         self.requests = []
         self.responses = {}
         self.downloads = []
+        self.timeouts = []
 
         def fake_call_api(url, body, headers, timeout, key):
             self.requests.append((url, json.loads(body) if body and headers.get("Content-Type") == "application/json"
                                   else body, headers))
+            self.timeouts.append(timeout)
             queue = self.responses[url]
-            return json.dumps(queue.pop(0) if len(queue) > 1 else queue[0]).encode()
+            item = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(item, Exception):
+                raise item
+            return json.dumps(item).encode()
 
         def fake_download(url, limit, timeout, trusted_host=""):
             self.downloads.append(url)
@@ -267,6 +272,91 @@ class OpenAIOfficial(Sandbox):
         code, out = self.call({"prompt": "猫", "reference_images": [self.reference()]})
         self.assertEqual(code, 0, out)
         self.assertTrue(self.requests[0][2]["Content-Type"].startswith("multipart/form-data"))
+
+    def test_gpt_image_omits_response_format(self):
+        self.responses = {"https://api.openai.com/v1/images/generations": [
+            self.mod.HttpError(400, "invalid response_format")]}
+        code, out = self.call({"prompt": "猫"})
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.requests), 1)
+        self.assertNotIn("response_format", self.requests[0][1])
+        self.assertIn("invalid response_format", out)
+
+
+class CompatibleResponseFormatFallback(Sandbox):
+    settings = {"provider": "compatible", "compatible.base_url": "https://compat.example/v1",
+                "compatible.api_key": "sk-c", "compatible.model": "dall-e-3"}
+    URL = "https://compat.example/v1/images/generations"
+
+    def test_b64_json_accepted_on_first_try(self):
+        self.responses = {self.URL: [{"data": [{"b64_json": base64.b64encode(PNG).decode()}]}]}
+        code, out = self.call({"prompt": "猫"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0][1]["response_format"], "b64_json")
+        self.assertNotIn("自动改用", out)
+
+    def test_fallback_from_b64_json_to_url(self):
+        self.responses = {self.URL: [
+            self.mod.HttpError(400, "站点用户 API 目前仅支持 response_format=url"),
+            {"data": [{"url": "https://cdn.example/out.png"}]},
+        ]}
+        code, out = self.call({"prompt": "猫"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual([r[1].get("response_format") for r in self.requests], ["b64_json", "url"])
+        self.assertEqual(self.downloads, ["https://cdn.example/out.png"])
+        self.assertIn("这个接口不认 b64_json，已自动改用 response_format=url。", out)
+
+    def test_fallback_to_omitted_response_format(self):
+        self.responses = {self.URL: [
+            self.mod.HttpError(400, "unsupported b64_json"),
+            self.mod.HttpError(422, "不支持url参数"),
+            {"data": [{"b64_json": base64.b64encode(PNG).decode()}]},
+        ]}
+        code, out = self.call({"prompt": "猫"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual([r[1].get("response_format") for r in self.requests], ["b64_json", "url", None])
+        self.assertNotIn("response_format", self.requests[2][1])
+        self.assertIn("这个接口不认 b64_json、url，已自动改用 不传 response_format。", out)
+
+    def test_unrelated_400_does_not_retry(self):
+        self.responses = {self.URL: [self.mod.HttpError(400, "content policy violation")]}
+        code, out = self.call({"prompt": "猫"})
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("content policy violation", out)
+
+    def test_url_substring_does_not_trigger_false_retry(self):
+        self.responses = {self.URL: [
+            self.mod.HttpError(400, "unsupported response_format"),
+            self.mod.HttpError(400, "invalid image_url in prompt"),
+        ]}
+        code, out = self.call({"prompt": "猫"})
+        self.assertEqual(code, 1)
+        self.assertEqual([r[1].get("response_format") for r in self.requests], ["b64_json", "url"])
+        self.assertIn("invalid image_url in prompt", out)
+
+    def test_all_formats_rejected_reports_last_error(self):
+        self.responses = {self.URL: [
+            self.mod.HttpError(422, "invalid response_format: b64_json"),
+            self.mod.HttpError(422, "invalid response_format: url"),
+            self.mod.HttpError(422, "missing response_format"),
+        ]}
+        code, out = self.call({"prompt": "猫"})
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.requests), 3)
+        self.assertIn("missing response_format", out)
+
+    def test_retry_deducts_elapsed_timeout(self):
+        self.responses = {self.URL: [
+            self.mod.HttpError(400, "only response_format=url supported"),
+            {"data": [{"url": "https://cdn.example/out.png"}]},
+        ]}
+        clock = iter([100.0, 100.0, 125.0, 130.0, 131.0])
+        with mock.patch.object(self.mod.time, "monotonic", lambda: next(clock)):
+            code, out = self.call({"prompt": "猫"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.timeouts, [300, 275])
 
 
 class MissingConfig(Sandbox):

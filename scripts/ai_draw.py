@@ -431,24 +431,20 @@ def common_fields(settings, model, quality_ok, format_ok, transparent_ok, notes)
     return fields
 
 
-def openai_request(settings, base_url, key, model, prompt, aspect, references, notes):
-    """OpenAI 官方和兼容接口：没有参考图走 generations（JSON），有参考图走 edits（multipart）。"""
+def openai_fields(settings, model, prompt, aspect, notes):
     fields = {"model": model, "prompt": prompt, "n": 1}
     size = resolve_size(text_setting(settings, "size"), model, aspect)
     if size:
         fields["size"] = size
     fields.update(common_fields(settings, model, False, False, True, notes))
-    if references:
-        body, content_type = multipart(fields, references)
-        return endpoint(base_url, "images/edits"), body, headers_for(key, content_type)
-    if is_gpt_image(model):
-        if text_setting(settings, "moderation", "auto") != "auto":
-            fields["moderation"] = text_setting(settings, "moderation")
-    else:
-        # DALL·E 这类默认交网址，要它直接交图
-        fields["response_format"] = "b64_json"
-    body = json.dumps(fields, ensure_ascii=False).encode()
-    return endpoint(base_url, "images/generations"), body, headers_for(key, "application/json")
+    return fields
+
+
+def openai_request(settings, base_url, key, model, prompt, aspect, references, notes):
+    """OpenAI 官方和兼容接口带参考图时走 edits（multipart）。没参考图的 generations 见 openai_generate。"""
+    fields = openai_fields(settings, model, prompt, aspect, notes)
+    body, content_type = multipart(fields, references)
+    return endpoint(base_url, "images/edits"), body, headers_for(key, content_type)
 
 
 def rightcode_request(settings, base_url, key, model, prompt, aspect, resolution, references, notes):
@@ -501,8 +497,24 @@ def error_text(body, key):
     return text[:500] + ("…" if len(text) > 500 else "")
 
 
+class HttpError(Exception):
+    """接口回了 HTTP 错误：code 是状态码，detail 是脱敏并截断后的服务原文。
+
+    call_api 抛它而不是直接 fail，是为了让 generations 能在被拒一种
+    response_format 时换下一种再试；其余调用方按原样报错。
+    """
+
+    def __init__(self, code, detail):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
 def call_api(url, body, headers, timeout, key):
-    """POST when body is given, GET otherwise; returns the raw response."""
+    """POST when body is given, GET otherwise; returns the raw response.
+
+    HTTP 错误抛 HttpError，其余网络错误照旧直接失败。
+    """
     request = urllib.request.Request(url, data=body, headers=headers, method="POST" if body is not None else "GET")
     try:
         with DIRECT.open(request, timeout=timeout) as response:
@@ -512,7 +524,7 @@ def call_api(url, body, headers, timeout, key):
             detail = error_text(exc.read(MAX_ERROR_BYTES), key)
         except OSError:
             detail = ""
-        fail(f"生图接口回了 {exc.code}：{detail or exc.reason}")
+        raise HttpError(exc.code, detail or exc.reason)
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         reason = getattr(exc, "reason", None) or exc
         if isinstance(reason, TimeoutError):
@@ -528,6 +540,59 @@ def parse_json(raw):
     if not isinstance(response, dict):
         fail(f"生图接口交回的不是 JSON 对象：{json.dumps(response, ensure_ascii=False)[:300]}")
     return response
+
+
+def response_format_rejected(exc, fmt):
+    """接口是不是以参数错误拒了 response_format 本身，而不是提示词、size 这类别的问题。"""
+    if exc.code not in (400, 422):
+        return False
+    detail = exc.detail.lower()
+    if "response_format" in detail:
+        return True
+    return bool(fmt) and re.search(rf"(?<![a-z0-9_]){re.escape(fmt)}(?![a-z0-9_])", detail) is not None
+
+
+def openai_generate(settings, base_url, key, model, prompt, aspect, notes, deadline):
+    """OpenAI 和兼容接口的 generations：response_format 逐个试。
+
+    非 gpt-image 模型按 b64_json → url → 不传的顺序试：先要直接交图，省一次
+    下载，也不受网址过期和主机信任限制；有些兼容站点只收其中一种（实测有
+    站点回 400「仅支持 response_format=url」，也有站点什么都不收），就换下一种。
+    只在接口以 400/422 明确拒了某个格式时才换，其余错误原样报错、不重试
+    （参数没过不会扣费，但别的问题重试一遍可能扣两次）；最后一种再被拒就报
+    最后一次的错。哪种成功的、和被拒的哪种，都在 notes 里说一声。
+    extract_image 对 b64_json 和 url 两种回法都认得，url 走 download 的检查。
+    """
+    fields = openai_fields(settings, model, prompt, aspect, notes)
+    if is_gpt_image(model):
+        if text_setting(settings, "moderation", "auto") != "auto":
+            fields["moderation"] = text_setting(settings, "moderation")
+        formats = [None]
+    else:
+        formats = ["b64_json", "url", None]
+    url = endpoint(base_url, "images/generations")
+    headers = headers_for(key, "application/json")
+    dropped = []
+    for index, fmt in enumerate(formats):
+        attempt = dict(fields)
+        if fmt:
+            attempt["response_format"] = fmt
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            fail("生图还没画完就到了超时。画质、尺寸调低些，或者在软件包页把超时调长")
+        try:
+            response = parse_json(call_api(url, json.dumps(attempt, ensure_ascii=False).encode(),
+                                            headers, max(1, int(remaining)), key))
+        except HttpError as exc:
+            if index == len(formats) - 1 or not response_format_rejected(exc, fmt):
+                fail(f"生图接口回了 {exc.code}：{exc.detail}")
+            dropped.append(fmt or "不传")
+            progress(f"{model} rejected response_format={fmt or 'omitted'} ({exc.code}), trying another format")
+            continue
+        if dropped:
+            used = f"response_format={fmt}" if fmt else "不传 response_format"
+            notes.append(f"这个接口不认 {'、'.join(dropped)}，已自动改用 {used}。")
+        return response
 
 
 def task_error(response, key):
@@ -676,10 +741,19 @@ def main():
     if provider == "rightcode":
         url, body, headers = rightcode_request(settings, base_url, key, model, prompt, aspect, resolution,
                                                references, notes)
-        response = rightcode_wait(url, body, headers, started + timeout, key, site_root(base_url))
-    else:
+        try:
+            response = rightcode_wait(url, body, headers, started + timeout, key, site_root(base_url))
+        except HttpError as exc:
+            fail(f"生图接口回了 {exc.code}：{exc.detail}")
+    elif references:
         url, body, headers = openai_request(settings, base_url, key, model, prompt, aspect, references, notes)
-        response = parse_json(call_api(url, body, headers, timeout, key))
+        try:
+            response = parse_json(call_api(url, body, headers, timeout, key))
+        except HttpError as exc:
+            fail(f"生图接口回了 {exc.code}：{exc.detail}")
+    else:
+        url = endpoint(base_url, "images/generations")
+        response = openai_generate(settings, base_url, key, model, prompt, aspect, notes, started + timeout)
     download_timeout = max(REFERENCE_TIMEOUT, int(started + timeout - time.monotonic()))
     data, revised = extract_image(response, (urllib.parse.urlsplit(url).hostname or "").lower(), download_timeout)
     elapsed = time.monotonic() - started
